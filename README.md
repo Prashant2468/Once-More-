@@ -7,12 +7,14 @@
 ## Features
 
 ### 1. Main Super Admin Panel
+
 - **Dashboard:** Platform-wide statistics (shops, unique customers, loyalty programs, stamps issued, rewards redeemed, active memberships), interactive growth chart, recent shops, recent customers, and chronological activity feed.
 - **Shops Management:** Search, filter, register, edit, activate, deactivate, suspend, or delete shops and shop owners, plus drill down into each shop's loyalty programs, enrolled customers, and stamp audit trails.
 - **Customers Directory:** Unified global customer directory showing each unique customer once alongside separate per-shop/program membership cards and activity histories.
 - **Settings:** Admin profile, password update, and platform branding settings.
 
 ### 2. Shopkeeper Admin Panel
+
 - **Isolated Shop View:** Each shop owner logs in with their registered name and email and manages only their own shop's data.
 - **Dashboard & Reports:** Live shop KPIs, Stamps & Rewards activity chart, incoming stamp queue, program performance, and date-filtered reports.
 - **Loyalty Programs:** Create, edit, activate/deactivate, or delete loyalty programs with configurable stamp targets, reward types, and a **Stamp Cooldown Timer** (`0`–`168` hours, default `12` hours).
@@ -21,6 +23,7 @@
 - **Stamp & Reward Requests:** Filter requests by customer name/mobile and date, approve/reject stamp requests, and confirm reward redemptions with real-time SSE sync.
 
 ### 3. Customer QR Check-In & Digital Wallet
+
 - **Secure QR Access:** Shops resolve via unique, unguessable `qr_token` links stored in MySQL (`shop_qr_codes`).
 - **Cookie-Persisted Session:** First-time customers register with mobile number, name, and optional email; returning customers auto-login via browser cookie across shops.
 - **Live Stamp Updates & Cooldown Timer:** Instant SSE updates with animated stamp increments, total redeems counter & confirmation message on the wallet card, and a live countdown timer after stamp approval or reward redemption.
@@ -65,15 +68,18 @@ Once More Admin/
 ## Local Setup & Installation
 
 ### 1. Prerequisites
+
 - **Node.js** (v18+ recommended)
 - **MySQL** server (e.g., MySQL Workbench / local MySQL 8+)
 
 ### 2. Install Dependencies
+
 ```bash
 npm install
 ```
 
 ### 3. Configure Environment Variables
+
 Copy `.env.example` to `.env` and update your MySQL credentials:
 
 ```bash
@@ -82,6 +88,7 @@ Copy-Item .env.example .env
 ```
 
 Edit `.env`:
+
 ```env
 DB_HOST=127.0.0.1
 DB_PORT=3306
@@ -92,18 +99,23 @@ PORT=5000
 ```
 
 ### 4. Initialize Database
+
 Create the `oncemore_db` schema (and seed initial data if empty):
+
 ```bash
 npm run db:setup
 ```
 
 ### 5. Run the Application
+
 Start the Express backend server in one terminal:
+
 ```bash
 npm run server
 ```
 
 Start the Vite React dev server in a second terminal:
+
 ```bash
 npm run dev
 ```
@@ -111,6 +123,7 @@ npm run dev
 Vite proxies `/api/*` requests to `http://localhost:5000` automatically.
 
 ### 6. Build for Production
+
 ```bash
 npm run build
 ```
