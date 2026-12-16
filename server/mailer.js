@@ -3,16 +3,21 @@ import nodemailer from 'nodemailer';
 let cachedTestTransporter = null;
 
 async function getTransporter() {
-  if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
+  const host = (process.env.SMTP_HOST || '').trim();
+  const user = (process.env.SMTP_USER || '').trim();
+  const pass = (process.env.SMTP_PASS || '').trim();
+  const port = Number((process.env.SMTP_PORT || '587').trim());
+
+  if (host && user && pass) {
     return {
       isTestInbox: false,
       transporter: nodemailer.createTransport({
-        host: process.env.SMTP_HOST,
-        port: Number(process.env.SMTP_PORT || 587),
-        secure: Number(process.env.SMTP_PORT || 587) === 465,
+        host,
+        port,
+        secure: port === 465,
         auth: {
-          user: process.env.SMTP_USER,
-          pass: process.env.SMTP_PASS,
+          user,
+          pass,
         },
       }),
     };

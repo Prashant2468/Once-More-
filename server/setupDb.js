@@ -16,8 +16,21 @@ function normalizeDigits(m = '') {
   return d.length > 10 ? d.slice(-10) : d;
 }
 
+function hashPassword(plain) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(plain), salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
 export async function setupAndSeedDatabase() {
-  const sql = fs.readFileSync(schemaPath, 'utf8');
+  const dbName = (process.env.DB_NAME || 'oncemore_db').trim();
+  const rawSql = fs.readFileSync(schemaPath, 'utf8');
+  const ssl =
+    process.env.DB_SSL === 'true'
+      ? {
+          rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
+        }
+      : undefined;
 
   const conn = await mysql.createConnection({
     host: process.env.DB_HOST || '127.0.0.1',
@@ -26,14 +39,23 @@ export async function setupAndSeedDatabase() {
     password: process.env.DB_PASSWORD ?? '',
     multipleStatements: true,
     dateStrings: true,
+    ssl,
   });
 
   try {
-    console.log('Applying database/schema.sql to MySQL...');
-    await conn.query(sql);
-
-    const dbName = process.env.DB_NAME || 'oncemore_db';
-    await conn.query(`USE \`${dbName}\``);
+    console.log(`Applying database/schema.sql to MySQL (${dbName})...`);
+    const targetSql = rawSql.replace(/`oncemore_db`/g, `\`${dbName}\``);
+    try {
+      await conn.query(targetSql);
+      await conn.query(`USE \`${dbName}\``);
+    } catch (schemaErr) {
+      // Cloud DBs like Aiven (defaultdb) may forbid CREATE DATABASE; connect directly to existing dbName
+      const tableOnlySql = targetSql
+        .replace(/CREATE DATABASE[\s\S]*?;\s*/i, '')
+        .replace(/USE\s+`[^`]+`;\s*/i, '');
+      await conn.query(`USE \`${dbName}\``);
+      await conn.query(tableOnlySql);
+    }
 
     const [[{ count: existingShops }]] = await conn.query(
       'SELECT COUNT(*) AS count FROM shops'
@@ -51,7 +73,7 @@ export async function setupAndSeedDatabase() {
     await conn.query(
       `INSERT INTO admins (name, email, phone, role, password_hash)
        VALUES (?, ?, ?, ?, ?)`,
-      ['Aarav Deshmukh', 'admin@gmail.com', '+91 98200 00101', 'Super Admin', 'admin123']
+      ['Aarav Deshmukh', 'admin@gmail.com', '+91 98200 00101', 'Super Admin', hashPassword('admin123')]
     );
 
     await conn.query(
@@ -76,7 +98,7 @@ export async function setupAndSeedDatabase() {
       const [ownerRes] = await conn.query(
         `INSERT INTO shop_owners (owner_code, full_name, mobile, email, password_hash, status)
          VALUES (?, ?, ?, ?, ?, ?)`,
-        [ownerCode, s.ownerName, s.ownerMobile, s.ownerEmail, 'shop123', s.status]
+        [ownerCode, s.ownerName, s.ownerMobile, s.ownerEmail, hashPassword('shop123'), s.status]
       );
       const ownerId = ownerRes.insertId;
       ownerIdByShopCode[s.id] = ownerId;

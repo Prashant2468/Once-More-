@@ -21,6 +21,7 @@ import {
   PageLoader,
 } from '../../components/ui';
 import { formatDate, formatNumber } from '../../utils/formatters';
+import { fileToBase64Image } from '../../utils/image';
 
 const REWARD_TYPES = [
   'Free Item',
@@ -109,12 +110,15 @@ export function ShopkeeperProgramsPage() {
     setModalOpen(true);
   };
 
-  const handleImage = (e) => {
+  const handleImage = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => setForm((p) => ({ ...p, programImageUrl: String(reader.result || '') }));
-    reader.readAsDataURL(file);
+    try {
+      const base64 = await fileToBase64Image(file);
+      if (base64) setForm((p) => ({ ...p, programImageUrl: base64 }));
+    } catch {
+      // Ignore failed image read
+    }
   };
 
   const validate = () => {

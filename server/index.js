@@ -1,4 +1,7 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
@@ -8,11 +11,30 @@ import { WALLET_CARD_THEMES } from '../src/utils/constants.js';
 
 dotenv.config();
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = Number(process.env.PORT || 5000);
 
-app.use(cors());
-app.use(express.json({ limit: '5mb' }));
+const AUTH_SECRET =
+  process.env.AUTH_SECRET ||
+  crypto
+    .createHash('sha256')
+    .update(
+      `${process.env.DB_HOST || '127.0.0.1'}|${process.env.DB_NAME || 'oncemore_db'}|oncemore-auth-v1`
+    )
+    .digest('hex');
+
+const corsOrigins = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean)
+  : null;
+
+app.use(
+  cors({
+    origin: corsOrigins && corsOrigins.length > 0 ? corsOrigins : true,
+    credentials: true,
+  })
+);
+app.use(express.json({ limit: '10mb' }));
 
 // ============================================================================
 // REAL-TIME SERVER-SENT EVENTS (SSE) STREAM
@@ -101,6 +123,118 @@ function toIsoTs(mysqlDt) {
 
 function hashOtp(otp) {
   return crypto.createHash('sha256').update(String(otp)).digest('hex');
+}
+
+function hashPassword(plain) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(plain), salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+function verifyPassword(plain, storedHash) {
+  if (!storedHash || !plain) return false;
+  const raw = String(storedHash);
+  if (raw.startsWith('scrypt:')) {
+    const parts = raw.split(':');
+    if (parts.length !== 3) return false;
+    const [, salt, hexDigest] = parts;
+    const derived = crypto.scryptSync(String(plain), salt, 64);
+    const expected = Buffer.from(hexDigest, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  }
+  return raw === String(plain);
+}
+
+function signAuthToken(payload) {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(
+    JSON.stringify({
+      ...payload,
+      exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', AUTH_SECRET)
+    .update(`${header}.${body}`)
+    .digest('base64url');
+  return `${header}.${body}.${sig}`;
+}
+
+function verifyAuthToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [header, body, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', AUTH_SECRET)
+    .update(`${header}.${body}`)
+    .digest();
+  const providedSig = Buffer.from(sig, 'base64url');
+  if (expectedSig.length !== providedSig.length) return null;
+  if (!crypto.timingSafeEqual(expectedSig, providedSig)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    if (!parsed.exp || parsed.exp < Date.now()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+app.use((req, _res, next) => {
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  req.auth = verifyAuthToken(bearer || queryToken);
+  next();
+});
+
+function requireAuth(req, res, next) {
+  if (!req.auth) {
+    return res.status(401).json({ ok: false, error: 'Authentication required. Please sign in.' });
+  }
+  next();
+}
+
+function requireAdmin(req, res, next) {
+  if (!req.auth) {
+    return res.status(401).json({ ok: false, error: 'Authentication required. Please sign in.' });
+  }
+  if (req.auth.role !== 'admin') {
+    return res.status(403).json({ ok: false, error: 'Super Admin access required.' });
+  }
+  next();
+}
+
+function canAccessShop(req, shopCode) {
+  if (!req.auth) return false;
+  if (req.auth.role === 'admin') return true;
+  return req.auth.role === 'shopkeeper' && req.auth.shopCode === shopCode;
+}
+
+let passwordsMigrated = false;
+async function ensureHashedPasswords() {
+  if (passwordsMigrated) return;
+  const [admins] = await pool.query('SELECT id, password_hash FROM admins');
+  for (const a of admins) {
+    if (a.password_hash && !String(a.password_hash).startsWith('scrypt:')) {
+      await pool.query('UPDATE admins SET password_hash = ? WHERE id = ?', [
+        hashPassword(a.password_hash),
+        a.id,
+      ]);
+    }
+  }
+  const [owners] = await pool.query('SELECT id, password_hash FROM shop_owners');
+  for (const o of owners) {
+    if (o.password_hash && !String(o.password_hash).startsWith('scrypt:')) {
+      await pool.query('UPDATE shop_owners SET password_hash = ? WHERE id = ?', [
+        hashPassword(o.password_hash),
+        o.id,
+      ]);
+    }
+  }
+  passwordsMigrated = true;
 }
 
 function generateSecureQrToken() {
@@ -194,6 +328,7 @@ app.get('/api/health', async (_req, res) => {
 
 app.post('/api/auth/admin/login', async (req, res) => {
   try {
+    await ensureHashedPasswords();
     const { email = '', password = '' } = req.body;
     const [[admin]] = await pool.query(
       'SELECT id, name, email, phone, role, password_hash, is_active FROM admins WHERE LOWER(email) = LOWER(?) LIMIT 1',
@@ -202,12 +337,24 @@ app.post('/api/auth/admin/login', async (req, res) => {
     if (!admin || !admin.is_active) {
       return res.status(401).json({ ok: false, error: 'Admin account not found or inactive.' });
     }
-    if (admin.password_hash !== password) {
+    if (!verifyPassword(password, admin.password_hash)) {
       return res.status(401).json({ ok: false, error: 'Invalid admin email or password.' });
     }
+    if (!String(admin.password_hash).startsWith('scrypt:')) {
+      await pool.query('UPDATE admins SET password_hash = ? WHERE id = ?', [
+        hashPassword(password),
+        admin.id,
+      ]);
+    }
+    const token = signAuthToken({
+      role: 'admin',
+      adminId: admin.id,
+      email: admin.email,
+    });
     res.json({
       ok: true,
       role: 'admin',
+      token,
       admin: {
         name: admin.name,
         email: admin.email,
@@ -220,62 +367,12 @@ app.post('/api/auth/admin/login', async (req, res) => {
   }
 });
 
-// Direct Shopkeeper Login (Name + Email verified against shop_owners, no OTP)
-app.post('/api/auth/shopkeeper/login', async (req, res) => {
-  try {
-    const { ownerName = '', email = '' } = req.body;
-    const cleanName = ownerName.trim();
-    const cleanEmail = email.trim().toLowerCase();
-
-    if (!cleanName || !cleanEmail) {
-      return res.status(400).json({
-        ok: false,
-        error: 'Please enter both Shopkeeper Name and Email Address.',
-      });
-    }
-
-    const [[owner]] = await pool.query(
-      `SELECT o.id AS owner_id, o.full_name, o.email, o.status AS owner_status,
-              s.shop_code, s.name AS shop_name, s.status AS shop_status
-       FROM shop_owners o
-       JOIN shops s ON s.owner_id = o.id
-       WHERE LOWER(o.email) = ?
-       LIMIT 1`,
-      [cleanEmail]
-    );
-
-    if (!owner) {
-      return res.status(404).json({
-        ok: false,
-        error: 'No shopkeeper account found with that email address.',
-      });
-    }
-
-    if (owner.full_name.trim().toLowerCase() !== cleanName.toLowerCase()) {
-      return res.status(401).json({
-        ok: false,
-        error: 'Shopkeeper name does not match the registered name for this email.',
-      });
-    }
-
-    if (owner.shop_status === 'Suspended' || owner.owner_status === 'Suspended') {
-      return res.status(403).json({
-        ok: false,
-        error: 'This shop account is currently suspended. Contact Super Admin.',
-      });
-    }
-
-    res.json({
-      ok: true,
-      role: 'shopkeeper',
-      shopCode: owner.shop_code,
-      shopName: owner.shop_name,
-      ownerName: owner.full_name,
-      ownerEmail: owner.email,
-    });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
+// Direct passwordless login disabled — shopkeepers must verify via Email OTP
+app.post('/api/auth/shopkeeper/login', (_req, res) => {
+  return res.status(403).json({
+    ok: false,
+    error: 'Email OTP verification is required to sign in as a Shop Owner.',
+  });
 });
 
 app.post('/api/auth/shopkeeper/send-otp', async (req, res) => {
@@ -352,7 +449,7 @@ app.post('/api/auth/shopkeeper/send-otp', async (req, res) => {
       ownerName: owner.full_name,
       previewUrl: mailInfo.previewUrl || null,
       isTestInbox: mailInfo.isTestInbox,
-      devOtp: mailInfo.isTestInbox ? otp : undefined,
+      devOtp: mailInfo.isTestInbox && process.env.NODE_ENV !== 'production' ? otp : undefined,
     });
   } catch (err) {
     await conn.rollback().catch(() => {});
@@ -414,9 +511,17 @@ app.post('/api/auth/shopkeeper/verify-otp', async (req, res) => {
     await conn.query('UPDATE shop_owner_otps SET is_used = 1 WHERE id = ?', [record.id]);
     await conn.commit();
 
+    const token = signAuthToken({
+      role: 'shopkeeper',
+      shopCode: record.shop_code,
+      ownerName: record.full_name,
+      email: record.owner_email,
+    });
+
     res.json({
       ok: true,
       role: 'shopkeeper',
+      token,
       shopCode: record.shop_code,
       shopName: record.shop_name,
       ownerName: record.full_name,
@@ -434,12 +539,48 @@ app.post('/api/auth/shopkeeper/verify-otp', async (req, res) => {
 // BOOTSTRAP DYNAMIC DATA FROM MYSQL
 // ============================================================================
 
-app.get('/api/bootstrap', async (_req, res) => {
+app.get('/api/bootstrap', async (req, res) => {
   try {
+    await ensureHashedPasswords();
     await ensureProgramCooldownColumn();
     await ensureSecureShopQrTokens();
     const [admins] = await pool.query('SELECT id, name, email, phone, role FROM admins LIMIT 1');
     const [settingsRows] = await pool.query('SELECT * FROM platform_settings WHERE id = 1');
+    const sRow = settingsRows[0];
+    const adminRow = admins[0];
+
+    const platformSettings = sRow
+      ? {
+          platformName: sRow.platform_name,
+          logoStyle: sRow.logo_style,
+          supportEmail: sRow.support_email,
+          supportPhone: sRow.support_phone,
+          supportAddress: sRow.support_address,
+        }
+      : null;
+
+    if (!req.auth) {
+      return res.json({
+        authenticated: false,
+        shops: [],
+        programs: [],
+        customers: [],
+        memberships: [],
+        stampTransactions: [],
+        rewardRedemptions: [],
+        stampRequests: [],
+        rewardRequests: [],
+        shopkeeperPrefs: {},
+        adminProfile: adminRow
+          ? { name: adminRow.name, role: adminRow.role }
+          : null,
+        platformSettings,
+      });
+    }
+
+    const isShopkeeper = req.auth.role === 'shopkeeper';
+    const scopedShopCode = isShopkeeper ? req.auth.shopCode : null;
+
     const [shopRows] = await pool.query(
       `SELECT s.*, o.full_name AS owner_name, o.mobile AS owner_mobile, o.email AS owner_email,
               sl.website_url, sl.google_review_url, sl.instagram_url, sl.facebook_url,
@@ -451,7 +592,9 @@ app.get('/api/bootstrap', async (_req, res) => {
        LEFT JOIN shop_social_links sl ON sl.shop_id = s.id
        LEFT JOIN shop_preferences sp ON sp.shop_id = s.id
        LEFT JOIN shop_qr_codes qr ON qr.shop_id = s.id
-       ORDER BY s.id DESC`
+       ${scopedShopCode ? 'WHERE s.shop_code = ?' : ''}
+       ORDER BY s.id DESC`,
+      scopedShopCode ? [scopedShopCode] : []
     );
 
     const [progRows] = await pool.query(
@@ -463,10 +606,22 @@ app.get('/api/bootstrap', async (_req, res) => {
        FROM loyalty_programs p
        JOIN shops s ON s.id = p.shop_id
        LEFT JOIN wallet_card_designs d ON d.program_id = p.id
-       ORDER BY p.id DESC`
+       ${scopedShopCode ? 'WHERE s.shop_code = ?' : ''}
+       ORDER BY p.id DESC`,
+      scopedShopCode ? [scopedShopCode] : []
     );
 
-    const [custRows] = await pool.query('SELECT * FROM customers ORDER BY id DESC');
+    const [custRows] = await pool.query(
+      scopedShopCode
+        ? `SELECT DISTINCT c.*
+           FROM customers c
+           JOIN customer_memberships m ON m.customer_id = c.id
+           JOIN shops s ON s.id = m.shop_id
+           WHERE s.shop_code = ?
+           ORDER BY c.id DESC`
+        : 'SELECT * FROM customers ORDER BY id DESC',
+      scopedShopCode ? [scopedShopCode] : []
+    );
 
     const [memRows] = await pool.query(
       `SELECT m.*, c.customer_code, s.shop_code, p.program_code
@@ -474,7 +629,9 @@ app.get('/api/bootstrap', async (_req, res) => {
        JOIN customers c ON c.id = m.customer_id
        JOIN shops s ON s.id = m.shop_id
        JOIN loyalty_programs p ON p.id = m.program_id
-       ORDER BY m.id DESC`
+       ${scopedShopCode ? 'WHERE s.shop_code = ?' : ''}
+       ORDER BY m.id DESC`,
+      scopedShopCode ? [scopedShopCode] : []
     );
 
     const [txnRows] = await pool.query(
@@ -484,7 +641,9 @@ app.get('/api/bootstrap', async (_req, res) => {
        JOIN customers c ON c.id = t.customer_id
        JOIN shops s ON s.id = t.shop_id
        JOIN loyalty_programs p ON p.id = t.program_id
-       ORDER BY t.issued_at DESC, t.id DESC`
+       ${scopedShopCode ? 'WHERE s.shop_code = ?' : ''}
+       ORDER BY t.issued_at DESC, t.id DESC`,
+      scopedShopCode ? [scopedShopCode] : []
     );
 
     const [redRows] = await pool.query(
@@ -494,7 +653,9 @@ app.get('/api/bootstrap', async (_req, res) => {
        JOIN customers c ON c.id = r.customer_id
        JOIN shops s ON s.id = r.shop_id
        JOIN loyalty_programs p ON p.id = r.program_id
-       ORDER BY r.redeemed_at DESC, r.id DESC`
+       ${scopedShopCode ? 'WHERE s.shop_code = ?' : ''}
+       ORDER BY r.redeemed_at DESC, r.id DESC`,
+      scopedShopCode ? [scopedShopCode] : []
     );
 
     const [sReqRows] = await pool.query(
@@ -504,7 +665,9 @@ app.get('/api/bootstrap', async (_req, res) => {
        JOIN customers c ON c.id = sr.customer_id
        JOIN shops s ON s.id = sr.shop_id
        JOIN loyalty_programs p ON p.id = sr.program_id
-       ORDER BY sr.requested_at DESC, sr.id DESC`
+       ${scopedShopCode ? 'WHERE s.shop_code = ?' : ''}
+       ORDER BY sr.requested_at DESC, sr.id DESC`,
+      scopedShopCode ? [scopedShopCode] : []
     );
 
     const [rReqRows] = await pool.query(
@@ -514,7 +677,9 @@ app.get('/api/bootstrap', async (_req, res) => {
        JOIN customers c ON c.id = rr.customer_id
        JOIN shops s ON s.id = rr.shop_id
        JOIN loyalty_programs p ON p.id = rr.program_id
-       ORDER BY rr.requested_at DESC, rr.id DESC`
+       ${scopedShopCode ? 'WHERE s.shop_code = ?' : ''}
+       ORDER BY rr.requested_at DESC, rr.id DESC`,
+      scopedShopCode ? [scopedShopCode] : []
     );
 
     const shopkeeperPrefs = {};
@@ -664,10 +829,9 @@ app.get('/api/bootstrap', async (_req, res) => {
       processedAt: toIsoTs(rr.processed_at),
     }));
 
-    const sRow = settingsRows[0];
-    const adminRow = admins[0];
-
     res.json({
+      authenticated: true,
+      role: req.auth.role,
       shops,
       programs,
       customers,
@@ -677,23 +841,18 @@ app.get('/api/bootstrap', async (_req, res) => {
       stampRequests,
       rewardRequests,
       shopkeeperPrefs,
-      adminProfile: adminRow
-        ? {
-            name: adminRow.name,
-            email: adminRow.email,
-            phone: adminRow.phone,
-            role: adminRow.role,
-          }
-        : null,
-      platformSettings: sRow
-        ? {
-            platformName: sRow.platform_name,
-            logoStyle: sRow.logo_style,
-            supportEmail: sRow.support_email,
-            supportPhone: sRow.support_phone,
-            supportAddress: sRow.support_address,
-          }
-        : null,
+      adminProfile:
+        req.auth.role === 'admin' && adminRow
+          ? {
+              name: adminRow.name,
+              email: adminRow.email,
+              phone: adminRow.phone,
+              role: adminRow.role,
+            }
+          : adminRow
+          ? { name: adminRow.name, role: adminRow.role }
+          : null,
+      platformSettings,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -701,10 +860,257 @@ app.get('/api/bootstrap', async (_req, res) => {
 });
 
 // ============================================================================
+// PUBLIC CUSTOMER QR CHECK-IN API (Scoped strictly to 1 QR token & 1 customer)
+// ============================================================================
+
+app.get('/api/public/join/:qrToken', async (req, res) => {
+  try {
+    await ensureProgramCooldownColumn();
+    await ensureSecureShopQrTokens();
+    const { qrToken } = req.params;
+    const customerCode = typeof req.query.customerCode === 'string' ? req.query.customerCode.trim() : '';
+
+    const [[shopRow]] = await pool.query(
+      `SELECT s.*, o.full_name AS owner_name,
+              sl.website_url, sl.google_review_url, sl.instagram_url, sl.facebook_url,
+              qr.qr_token
+       FROM shop_qr_codes qr
+       JOIN shops s ON s.id = qr.shop_id
+       JOIN shop_owners o ON o.id = s.owner_id
+       LEFT JOIN shop_social_links sl ON sl.shop_id = s.id
+       WHERE qr.qr_token = ?
+       LIMIT 1`,
+      [qrToken]
+    );
+
+    if (!shopRow) {
+      return res.status(404).json({ ok: false, error: 'Invalid or unverified QR link.' });
+    }
+
+    const shop = {
+      id: shopRow.shop_code,
+      name: shopRow.name,
+      ownerName: shopRow.owner_name,
+      category: shopRow.category,
+      description: shopRow.description || '',
+      address: shopRow.address,
+      city: shopRow.city,
+      openingHours: shopRow.opening_hours || '',
+      status: shopRow.status,
+      logoColor: shopRow.logo_color,
+      logoUrl: shopRow.logo_url || '',
+      coverImageUrl: shopRow.cover_image_url || '',
+      websiteUrl: shopRow.website_url || '',
+      googleReviewUrl: shopRow.google_review_url || '',
+      instagramUrl: shopRow.instagram_url || '',
+      facebookUrl: shopRow.facebook_url || '',
+      qrToken: shopRow.qr_token,
+    };
+
+    const [progRows] = await pool.query(
+      `SELECT p.*, d.card_title, d.theme_key, d.bg_color, d.gradient_end, d.use_gradient,
+              d.primary_text_color, d.secondary_text_color, d.border_style,
+              d.corner_radius, d.font_style, d.stamp_icon, d.stamp_active_color,
+              d.stamp_inactive_color, d.bg_image_url
+       FROM loyalty_programs p
+       LEFT JOIN wallet_card_designs d ON d.program_id = p.id
+       WHERE p.shop_id = ? AND p.status = 'Active'
+       ORDER BY p.id DESC`,
+      [shopRow.id]
+    );
+
+    const programs = progRows.map((p) => ({
+      id: p.program_code,
+      shopId: shopRow.shop_code,
+      name: p.name,
+      description: p.description,
+      requiredStamps: p.required_stamps,
+      rewardName: p.reward_title,
+      rewardTitle: p.reward_title,
+      rewardDescription: p.reward_description || '',
+      rewardType: p.reward_type,
+      rewardValue: p.reward_value || '',
+      minPurchaseAmount: Number(p.min_purchase_amount || 0),
+      earningRules: p.earning_rules || '',
+      stampCooldownHours:
+        p.stamp_cooldown_hours !== null && p.stamp_cooldown_hours !== undefined
+          ? Number(p.stamp_cooldown_hours)
+          : 12,
+      programImageUrl: p.program_image_url || '',
+      status: p.status,
+      createdAt: p.created_date,
+      cardDesign: {
+        cardTitle: p.card_title || `${p.name} Pass`,
+        themeKey: p.theme_key || 'sunset-gradient',
+        bgColor: p.bg_color || '#F75D3E',
+        gradientEnd: p.gradient_end || '#FB923C',
+        useGradient: Boolean(p.use_gradient),
+        primaryTextColor: p.primary_text_color || '#FFFFFF',
+        secondaryTextColor: p.secondary_text_color || '#FFF7ED',
+        borderStyle: p.border_style || 'none',
+        cornerRadius: p.corner_radius || 'rounded-2xl',
+        fontStyle: p.font_style || 'modern',
+        stampIcon: p.stamp_icon || 'stamp',
+        stampActiveColor: p.stamp_active_color || '#111317',
+        stampInactiveColor: p.stamp_inactive_color || 'rgba(255,255,255,0.24)',
+        bgImageUrl: p.bg_image_url || '',
+      },
+    }));
+
+    let customer = null;
+    let memberships = [];
+    let stampTransactions = [];
+    let rewardRedemptions = [];
+    let stampRequests = [];
+    let rewardRequests = [];
+
+    if (customerCode) {
+      const [[custRow]] = await pool.query(
+        'SELECT * FROM customers WHERE customer_code = ? LIMIT 1',
+        [customerCode]
+      );
+      if (custRow) {
+        customer = {
+          id: custRow.customer_code,
+          name: custRow.full_name,
+          mobile: custRow.mobile,
+          email: custRow.email || '',
+          registrationDate: custRow.registration_date,
+          status: custRow.status,
+        };
+
+        const [memRows] = await pool.query(
+          `SELECT m.*, p.program_code
+           FROM customer_memberships m
+           JOIN loyalty_programs p ON p.id = m.program_id
+           WHERE m.shop_id = ? AND m.customer_id = ?`,
+          [shopRow.id, custRow.id]
+        );
+        memberships = memRows.map((m) => ({
+          id: m.membership_code,
+          customerId: custRow.customer_code,
+          shopId: shopRow.shop_code,
+          programId: m.program_code,
+          enrollmentDate: m.enrollment_date,
+          currentStamps: m.current_stamps,
+          totalVisits: m.total_visits,
+          lastVisitDate: m.last_visit_date,
+          rewardStatus: m.reward_status,
+          isActive: Boolean(m.is_active),
+        }));
+
+        const [txnRows] = await pool.query(
+          `SELECT t.*, m.membership_code, p.program_code
+           FROM stamp_transactions t
+           JOIN customer_memberships m ON m.id = t.membership_id
+           JOIN loyalty_programs p ON p.id = t.program_id
+           WHERE t.shop_id = ? AND t.customer_id = ?
+           ORDER BY t.issued_at DESC, t.id DESC`,
+          [shopRow.id, custRow.id]
+        );
+        stampTransactions = txnRows.map((t) => ({
+          id: t.transaction_code,
+          membershipId: t.membership_code,
+          customerId: custRow.customer_code,
+          shopId: shopRow.shop_code,
+          programId: t.program_code,
+          stampsIssued: t.stamps_issued,
+          date: t.issued_date,
+          timestamp: toIsoTs(t.issued_at),
+          note: t.note || '',
+          issuedBy: t.issued_by,
+        }));
+
+        const [redRows] = await pool.query(
+          `SELECT r.*, m.membership_code, p.program_code
+           FROM reward_redemptions r
+           JOIN customer_memberships m ON m.id = r.membership_id
+           JOIN loyalty_programs p ON p.id = r.program_id
+           WHERE r.shop_id = ? AND r.customer_id = ?
+           ORDER BY r.redeemed_at DESC, r.id DESC`,
+          [shopRow.id, custRow.id]
+        );
+        rewardRedemptions = redRows.map((r) => ({
+          id: r.redemption_code,
+          membershipId: r.membership_code,
+          customerId: custRow.customer_code,
+          shopId: shopRow.shop_code,
+          programId: r.program_code,
+          rewardName: r.reward_name,
+          rewardType: r.reward_type,
+          stampsUsed: r.stamps_used,
+          date: r.redeemed_date,
+          timestamp: toIsoTs(r.redeemed_at),
+          verifiedBy: r.verified_by,
+        }));
+
+        const [sReqRows] = await pool.query(
+          `SELECT sr.*, m.membership_code, p.program_code
+           FROM stamp_requests sr
+           JOIN customer_memberships m ON m.id = sr.membership_id
+           JOIN loyalty_programs p ON p.id = sr.program_id
+           WHERE sr.shop_id = ? AND sr.customer_id = ?
+           ORDER BY sr.requested_at DESC, sr.id DESC`,
+          [shopRow.id, custRow.id]
+        );
+        stampRequests = sReqRows.map((sr) => ({
+          id: sr.request_code,
+          shopId: shopRow.shop_code,
+          programId: sr.program_code,
+          customerId: custRow.customer_code,
+          membershipId: sr.membership_code,
+          stampsRequested: sr.stamps_requested,
+          billAmount: Number(sr.bill_amount || 0),
+          note: sr.note || '',
+          requestedAt: toIsoTs(sr.requested_at),
+          status: sr.status,
+          processedAt: toIsoTs(sr.processed_at),
+        }));
+
+        const [rReqRows] = await pool.query(
+          `SELECT rr.*, m.membership_code, p.program_code
+           FROM reward_requests rr
+           JOIN customer_memberships m ON m.id = rr.membership_id
+           JOIN loyalty_programs p ON p.id = rr.program_id
+           WHERE rr.shop_id = ? AND rr.customer_id = ?
+           ORDER BY rr.requested_at DESC, rr.id DESC`,
+          [shopRow.id, custRow.id]
+        );
+        rewardRequests = rReqRows.map((rr) => ({
+          id: rr.request_code,
+          shopId: shopRow.shop_code,
+          programId: rr.program_code,
+          customerId: custRow.customer_code,
+          membershipId: rr.membership_code,
+          rewardTitle: rr.reward_title,
+          requestedAt: toIsoTs(rr.requested_at),
+          status: rr.status,
+          processedAt: toIsoTs(rr.processed_at),
+        }));
+      }
+    }
+
+    res.json({
+      ok: true,
+      shop,
+      programs,
+      customer,
+      memberships,
+      stampTransactions,
+      rewardRedemptions,
+      stampRequests,
+      rewardRequests,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ============================================================================
 // SHOPS CRUD (Main Admin + Shopkeeper)
 // ============================================================================
 
-app.post('/api/shops', async (req, res) => {
+app.post('/api/shops', requireAdmin, async (req, res) => {
   const conn = await pool.getConnection();
   try {
     const f = req.body;
@@ -719,7 +1125,7 @@ app.post('/api/shops', async (req, res) => {
         f.ownerName.trim(),
         f.ownerMobile.trim(),
         f.ownerEmail.trim(),
-        'shop123',
+        hashPassword('shop123'),
         f.status || 'Active',
       ]
     );
@@ -806,7 +1212,10 @@ app.post('/api/shops', async (req, res) => {
   }
 });
 
-app.put('/api/shops/:shopCode', async (req, res) => {
+app.put('/api/shops/:shopCode', requireAuth, async (req, res) => {
+  if (!canAccessShop(req, req.params.shopCode)) {
+    return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+  }
   const conn = await pool.getConnection();
   try {
     const { shopCode } = req.params;
@@ -891,7 +1300,7 @@ app.put('/api/shops/:shopCode', async (req, res) => {
   }
 });
 
-app.patch('/api/shops/:shopCode/status', async (req, res) => {
+app.patch('/api/shops/:shopCode/status', requireAdmin, async (req, res) => {
   const conn = await pool.getConnection();
   try {
     const { shopCode } = req.params;
@@ -920,7 +1329,7 @@ app.patch('/api/shops/:shopCode/status', async (req, res) => {
   }
 });
 
-app.delete('/api/shops/:shopCode', async (req, res) => {
+app.delete('/api/shops/:shopCode', requireAdmin, async (req, res) => {
   const conn = await pool.getConnection();
   try {
     const { shopCode } = req.params;
@@ -944,7 +1353,10 @@ app.delete('/api/shops/:shopCode', async (req, res) => {
   }
 });
 
-app.patch('/api/shops/:shopCode/preferences', async (req, res) => {
+app.patch('/api/shops/:shopCode/preferences', requireAuth, async (req, res) => {
+  if (!canAccessShop(req, req.params.shopCode)) {
+    return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+  }
   try {
     const { shopCode } = req.params;
     const p = req.body;
@@ -977,10 +1389,13 @@ app.patch('/api/shops/:shopCode/preferences', async (req, res) => {
 // LOYALTY PROGRAMS & WALLET CARD DESIGNER CRUD
 // ============================================================================
 
-app.post('/api/programs', async (req, res) => {
+app.post('/api/programs', requireAuth, async (req, res) => {
+  const { shopId: shopCode, ...d } = req.body;
+  if (!canAccessShop(req, shopCode)) {
+    return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+  }
   const conn = await pool.getConnection();
   try {
-    const { shopId: shopCode, ...d } = req.body;
     await conn.beginTransaction();
     const [[shop]] = await conn.query('SELECT id FROM shops WHERE shop_code = ?', [shopCode]);
     if (!shop) {
@@ -1043,9 +1458,17 @@ app.post('/api/programs', async (req, res) => {
   }
 });
 
-app.put('/api/programs/:programCode', async (req, res) => {
+app.put('/api/programs/:programCode', requireAuth, async (req, res) => {
   try {
     const { programCode } = req.params;
+    const [[ownerRow]] = await pool.query(
+      `SELECT s.shop_code FROM loyalty_programs p JOIN shops s ON s.id = p.shop_id WHERE p.program_code = ?`,
+      [programCode]
+    );
+    if (!ownerRow) return res.status(404).json({ ok: false, error: 'Program not found' });
+    if (!canAccessShop(req, ownerRow.shop_code)) {
+      return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+    }
     const u = req.body;
     const cooldownUpdate =
       u.stampCooldownHours !== undefined && u.stampCooldownHours !== ''
@@ -1088,14 +1511,14 @@ app.put('/api/programs/:programCode', async (req, res) => {
   }
 });
 
-app.patch('/api/programs/:programCode/status', async (req, res) => {
+app.patch('/api/programs/:programCode/status', requireAuth, async (req, res) => {
   const conn = await pool.getConnection();
   try {
     const { programCode } = req.params;
     const { status } = req.body;
     await conn.beginTransaction();
     const [[prog]] = await conn.query(
-      `SELECT p.id, s.status AS shop_status
+      `SELECT p.id, s.shop_code, s.status AS shop_status
        FROM loyalty_programs p JOIN shops s ON s.id = p.shop_id
        WHERE p.program_code = ?`,
       [programCode]
@@ -1103,6 +1526,10 @@ app.patch('/api/programs/:programCode/status', async (req, res) => {
     if (!prog) {
       await conn.rollback();
       return res.status(404).json({ ok: false, error: 'Program not found' });
+    }
+    if (!canAccessShop(req, prog.shop_code)) {
+      await conn.rollback();
+      return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
     }
     await conn.query('UPDATE loyalty_programs SET status = ? WHERE id = ?', [status, prog.id]);
     await conn.query('UPDATE customer_memberships SET is_active = ? WHERE program_id = ?', [
@@ -1119,8 +1546,16 @@ app.patch('/api/programs/:programCode/status', async (req, res) => {
   }
 });
 
-app.delete('/api/programs/:programCode', async (req, res) => {
+app.delete('/api/programs/:programCode', requireAuth, async (req, res) => {
   try {
+    const [[prog]] = await pool.query(
+      `SELECT p.id, s.shop_code FROM loyalty_programs p JOIN shops s ON s.id = p.shop_id WHERE p.program_code = ?`,
+      [req.params.programCode]
+    );
+    if (!prog) return res.status(404).json({ ok: false, error: 'Program not found' });
+    if (!canAccessShop(req, prog.shop_code)) {
+      return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+    }
     const [result] = await pool.query('DELETE FROM loyalty_programs WHERE program_code = ?', [
       req.params.programCode,
     ]);
@@ -1133,14 +1568,18 @@ app.delete('/api/programs/:programCode', async (req, res) => {
   }
 });
 
-app.put('/api/programs/:programCode/card-design', async (req, res) => {
+app.put('/api/programs/:programCode/card-design', requireAuth, async (req, res) => {
   try {
     const { programCode } = req.params;
     const d = req.body;
-    const [[prog]] = await pool.query('SELECT id FROM loyalty_programs WHERE program_code = ?', [
-      programCode,
-    ]);
+    const [[prog]] = await pool.query(
+      `SELECT p.id, s.shop_code FROM loyalty_programs p JOIN shops s ON s.id = p.shop_id WHERE p.program_code = ?`,
+      [programCode]
+    );
     if (!prog) return res.status(404).json({ ok: false, error: 'Program not found' });
+    if (!canAccessShop(req, prog.shop_code)) {
+      return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+    }
     await pool.query(
       `UPDATE wallet_card_designs
        SET card_title = ?, theme_key = ?, bg_color = ?, gradient_end = ?, use_gradient = ?,
@@ -1176,7 +1615,7 @@ app.put('/api/programs/:programCode/card-design', async (req, res) => {
 // CUSTOMERS & MEMBERSHIPS CRUD (Main Admin + Shopkeeper + Customer)
 // ============================================================================
 
-app.post('/api/customers', async (req, res) => {
+app.post('/api/customers', requireAdmin, async (req, res) => {
   const conn = await pool.getConnection();
   try {
     const { name = '', mobile = '', email = '', status = 'Active' } = req.body;
@@ -1209,7 +1648,7 @@ app.post('/api/customers', async (req, res) => {
   }
 });
 
-app.put('/api/customers/:customerCode', async (req, res) => {
+app.put('/api/customers/:customerCode', requireAdmin, async (req, res) => {
   try {
     const { customerCode } = req.params;
     const { name, mobile, email, status } = req.body;
@@ -1240,7 +1679,7 @@ app.put('/api/customers/:customerCode', async (req, res) => {
   }
 });
 
-app.patch('/api/customers/:customerCode/status', async (req, res) => {
+app.patch('/api/customers/:customerCode/status', requireAdmin, async (req, res) => {
   try {
     await pool.query('UPDATE customers SET status = ? WHERE customer_code = ?', [
       req.body.status,
@@ -1252,7 +1691,7 @@ app.patch('/api/customers/:customerCode/status', async (req, res) => {
   }
 });
 
-app.delete('/api/customers/:customerCode', async (req, res) => {
+app.delete('/api/customers/:customerCode', requireAdmin, async (req, res) => {
   try {
     const [result] = await pool.query('DELETE FROM customers WHERE customer_code = ?', [
       req.params.customerCode,
@@ -1266,7 +1705,10 @@ app.delete('/api/customers/:customerCode', async (req, res) => {
   }
 });
 
-app.post('/api/shops/:shopCode/customers', async (req, res) => {
+app.post('/api/shops/:shopCode/customers', requireAuth, async (req, res) => {
+  if (!canAccessShop(req, req.params.shopCode)) {
+    return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+  }
   const conn = await pool.getConnection();
   try {
     const { shopCode } = req.params;
@@ -1342,8 +1784,16 @@ app.post('/api/shops/:shopCode/customers', async (req, res) => {
   }
 });
 
-app.delete('/api/memberships/:membershipCode', async (req, res) => {
+app.delete('/api/memberships/:membershipCode', requireAuth, async (req, res) => {
   try {
+    const [[mem]] = await pool.query(
+      `SELECT m.id, s.shop_code FROM customer_memberships m JOIN shops s ON s.id = m.shop_id WHERE m.membership_code = ?`,
+      [req.params.membershipCode]
+    );
+    if (!mem) return res.status(404).json({ ok: false, error: 'Membership not found' });
+    if (!canAccessShop(req, mem.shop_code)) {
+      return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+    }
     const [result] = await pool.query('DELETE FROM customer_memberships WHERE membership_code = ?', [
       req.params.membershipCode,
     ]);
@@ -1616,7 +2066,7 @@ app.post('/api/stamp-requests', async (req, res) => {
   }
 });
 
-app.post('/api/stamp-requests/:requestCode/approve', async (req, res) => {
+app.post('/api/stamp-requests/:requestCode/approve', requireAuth, async (req, res) => {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
@@ -1635,6 +2085,10 @@ app.post('/api/stamp-requests/:requestCode/approve', async (req, res) => {
     if (!sreq || sreq.status !== 'Pending') {
       await conn.rollback();
       return res.status(400).json({ ok: false, error: 'Request already processed or missing.' });
+    }
+    if (!canAccessShop(req, sreq.shop_code)) {
+      await conn.rollback();
+      return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
     }
 
     const [[mem]] = await conn.query(
@@ -1703,8 +2157,16 @@ app.post('/api/stamp-requests/:requestCode/approve', async (req, res) => {
   }
 });
 
-app.post('/api/stamp-requests/:requestCode/reject', async (req, res) => {
+app.post('/api/stamp-requests/:requestCode/reject', requireAuth, async (req, res) => {
   try {
+    const [[sreq]] = await pool.query(
+      `SELECT sr.id, s.shop_code FROM stamp_requests sr JOIN shops s ON s.id = sr.shop_id WHERE sr.request_code = ?`,
+      [req.params.requestCode]
+    );
+    if (!sreq) return res.status(404).json({ ok: false, error: 'Stamp request not found' });
+    if (!canAccessShop(req, sreq.shop_code)) {
+      return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+    }
     await pool.query(
       `UPDATE stamp_requests SET status = 'Rejected', processed_at = ?
        WHERE request_code = ? AND status = 'Pending'`,
@@ -1717,8 +2179,16 @@ app.post('/api/stamp-requests/:requestCode/reject', async (req, res) => {
   }
 });
 
-app.delete('/api/stamp-requests/:requestCode', async (req, res) => {
+app.delete('/api/stamp-requests/:requestCode', requireAuth, async (req, res) => {
   try {
+    const [[sreq]] = await pool.query(
+      `SELECT sr.id, s.shop_code FROM stamp_requests sr JOIN shops s ON s.id = sr.shop_id WHERE sr.request_code = ?`,
+      [req.params.requestCode]
+    );
+    if (!sreq) return res.status(404).json({ ok: false, error: 'Stamp request not found' });
+    if (!canAccessShop(req, sreq.shop_code)) {
+      return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+    }
     await pool.query('DELETE FROM stamp_requests WHERE request_code = ?', [
       req.params.requestCode,
     ]);
@@ -1728,10 +2198,13 @@ app.delete('/api/stamp-requests/:requestCode', async (req, res) => {
   }
 });
 
-app.post('/api/stamps/manual', async (req, res) => {
+app.post('/api/stamps/manual', requireAuth, async (req, res) => {
+  const { shopId: shopCode, programId: programCode, customerId: customerCode, note } = req.body;
+  if (!canAccessShop(req, shopCode)) {
+    return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+  }
   const conn = await pool.getConnection();
   try {
-    const { shopId: shopCode, programId: programCode, customerId: customerCode, note } = req.body;
     await conn.beginTransaction();
 
     const [[row]] = await conn.query(
@@ -1861,7 +2334,7 @@ app.post('/api/reward-requests', async (req, res) => {
   }
 });
 
-app.post('/api/reward-requests/:requestCode/approve', async (req, res) => {
+app.post('/api/reward-requests/:requestCode/approve', requireAuth, async (req, res) => {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
@@ -1880,6 +2353,10 @@ app.post('/api/reward-requests/:requestCode/approve', async (req, res) => {
     if (!rreq || rreq.status !== 'Pending') {
       await conn.rollback();
       return res.status(400).json({ ok: false, error: 'Reward request already processed.' });
+    }
+    if (!canAccessShop(req, rreq.shop_code)) {
+      await conn.rollback();
+      return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
     }
 
     const [[mem]] = await conn.query(
@@ -1950,8 +2427,16 @@ app.post('/api/reward-requests/:requestCode/approve', async (req, res) => {
   }
 });
 
-app.post('/api/reward-requests/:requestCode/reject', async (req, res) => {
+app.post('/api/reward-requests/:requestCode/reject', requireAuth, async (req, res) => {
   try {
+    const [[rreq]] = await pool.query(
+      `SELECT rr.id, s.shop_code FROM reward_requests rr JOIN shops s ON s.id = rr.shop_id WHERE rr.request_code = ?`,
+      [req.params.requestCode]
+    );
+    if (!rreq) return res.status(404).json({ ok: false, error: 'Reward request not found' });
+    if (!canAccessShop(req, rreq.shop_code)) {
+      return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+    }
     await pool.query(
       `UPDATE reward_requests SET status = 'Rejected', processed_at = ?
        WHERE request_code = ? AND status = 'Pending'`,
@@ -1963,8 +2448,16 @@ app.post('/api/reward-requests/:requestCode/reject', async (req, res) => {
   }
 });
 
-app.delete('/api/reward-requests/:requestCode', async (req, res) => {
+app.delete('/api/reward-requests/:requestCode', requireAuth, async (req, res) => {
   try {
+    const [[rreq]] = await pool.query(
+      `SELECT rr.id, s.shop_code FROM reward_requests rr JOIN shops s ON s.id = rr.shop_id WHERE rr.request_code = ?`,
+      [req.params.requestCode]
+    );
+    if (!rreq) return res.status(404).json({ ok: false, error: 'Reward request not found' });
+    if (!canAccessShop(req, rreq.shop_code)) {
+      return res.status(403).json({ ok: false, error: 'Unauthorized shop access.' });
+    }
     await pool.query('DELETE FROM reward_requests WHERE request_code = ?', [
       req.params.requestCode,
     ]);
@@ -1978,7 +2471,7 @@ app.delete('/api/reward-requests/:requestCode', async (req, res) => {
 // ADMIN PROFILE, PASSWORD & PLATFORM SETTINGS
 // ============================================================================
 
-app.put('/api/admin/profile', async (req, res) => {
+app.put('/api/admin/profile', requireAdmin, async (req, res) => {
   try {
     const { name, email, phone } = req.body;
     await pool.query('UPDATE admins SET name = ?, email = ?, phone = ? WHERE id = 1', [
@@ -1992,21 +2485,26 @@ app.put('/api/admin/profile', async (req, res) => {
   }
 });
 
-app.put('/api/admin/password', async (req, res) => {
+app.put('/api/admin/password', requireAdmin, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body;
+    if (!newPassword || String(newPassword).length < 6) {
+      return res.status(400).json({ ok: false, error: 'New password must be at least 6 characters.' });
+    }
     const [[admin]] = await pool.query('SELECT id, password_hash FROM admins WHERE id = 1');
-    if (!admin || admin.password_hash !== currentPassword) {
+    if (!admin || !verifyPassword(currentPassword, admin.password_hash)) {
       return res.status(400).json({ ok: false, error: 'Current password is incorrect.' });
     }
-    await pool.query('UPDATE admins SET password_hash = ? WHERE id = 1', [newPassword]);
+    await pool.query('UPDATE admins SET password_hash = ? WHERE id = 1', [
+      hashPassword(newPassword),
+    ]);
     res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ ok: false, error: err.message });
   }
 });
 
-app.put('/api/platform-settings', async (req, res) => {
+app.put('/api/platform-settings', requireAdmin, async (req, res) => {
   try {
     const s = req.body;
     await pool.query(
@@ -2025,6 +2523,16 @@ app.put('/api/platform-settings', async (req, res) => {
     res.status(400).json({ ok: false, error: err.message });
   }
 });
+
+// Serve production Vite build when present (enables single-host deployment on Render/Railway)
+const distDir = path.resolve(__dirname, '../dist');
+const distIndex = path.join(distDir, 'index.html');
+if (fs.existsSync(distIndex)) {
+  app.use(express.static(distDir));
+  app.get(/^(?!\/api).*/, (_req, res) => {
+    res.sendFile(distIndex);
+  });
+}
 
 app.listen(PORT, () => {
   console.log(`Once More API server running on http://localhost:${PORT}`);

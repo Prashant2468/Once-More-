@@ -13,6 +13,12 @@ export const dbConfig = {
   connectionLimit: 10,
   queueLimit: 0,
   dateStrings: true,
+  ssl:
+    process.env.DB_SSL === 'true'
+      ? {
+          rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
+        }
+      : undefined,
 };
 
 export const pool = mysql.createPool(dbConfig);

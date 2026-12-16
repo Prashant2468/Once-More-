@@ -20,6 +20,7 @@ import { useAdmin } from '../../context/AdminContext';
 import { BUSINESS_CATEGORIES } from '../../utils/constants';
 import { ShopAvatar, StatusBadge, PlanBadge, PageLoader } from '../../components/ui';
 import { formatDate } from '../../utils/formatters';
+import { fileToBase64Image } from '../../utils/image';
 
 export function MyShopPage() {
   const { activeShopId, shopMap, updateShop } = useAdmin();
@@ -64,14 +65,17 @@ export function MyShopPage() {
     return <PageLoader label="Loading your shop profile..." />;
   }
 
-  const handleImageUpload = (field, e) => {
+  const handleImageUpload = async (field, e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      setForm((prev) => ({ ...prev, [field]: String(reader.result || '') }));
-    };
-    reader.readAsDataURL(file);
+    try {
+      const base64 = await fileToBase64Image(file);
+      if (base64) {
+        setForm((prev) => ({ ...prev, [field]: base64 }));
+      }
+    } catch {
+      // Ignore failed image read
+    }
   };
 
   const validate = () => {
@@ -157,9 +161,9 @@ export function MyShopPage() {
         </div>
 
         <div className="px-4 sm:px-6 pb-4 sm:pb-6">
-          <div className="relative flex flex-col sm:flex-row sm:items-end justify-between gap-3 -mt-8 sm:-mt-10">
-            <div className="flex items-end gap-3 sm:gap-4">
-              <div className="relative shrink-0">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-end gap-3 sm:gap-4 min-w-0">
+              <div className="relative w-fit shrink-0 -mt-9 sm:-mt-11 z-10">
                 {(editing ? form.logoUrl : shop.logoUrl) ? (
                   <img
                     src={editing ? form.logoUrl : shop.logoUrl}
@@ -167,7 +171,7 @@ export function MyShopPage() {
                     className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-4 border-white shadow-md bg-white"
                   />
                 ) : (
-                  <div className="rounded-2xl border-4 border-white shadow-md">
+                  <div className="rounded-2xl border-4 border-white shadow-md bg-white">
                     <ShopAvatar name={shop.name} color={shop.logoColor} size="lg" />
                   </div>
                 )}
@@ -187,39 +191,41 @@ export function MyShopPage() {
                 )}
               </div>
 
-              <div className="pt-8 sm:pt-0 min-w-0">
+              <div className="pt-1 sm:pt-3 min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                  <h2 className="text-base sm:text-2xl font-display font-extrabold text-[#111317]">
+                  <h2 className="text-lg sm:text-2xl font-display font-extrabold text-[#111317] leading-tight">
                     {shop.name}
                   </h2>
                   <StatusBadge status={shop.status} size="sm" />
                   <PlanBadge plan={`${shop.subscriptionPlan} Plan`} />
                 </div>
-                <p className="text-[11px] sm:text-xs text-gray-500 mt-0.5">
+                <p className="text-[11px] sm:text-xs text-gray-500 mt-1">
                   {shop.category} • {shop.city} • Joined {formatDate(shop.registrationDate)}
                 </p>
               </div>
             </div>
 
-            {!editing ? (
-              <button
-                type="button"
-                onClick={() => setEditing(true)}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#111317] hover:bg-[#F75D3E] text-white text-xs font-semibold transition-colors cursor-pointer shrink-0 self-start sm:self-auto"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                Edit Shop Profile
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setEditing(false)}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 text-xs font-semibold text-gray-600 hover:bg-gray-50 cursor-pointer shrink-0 self-start sm:self-auto"
-              >
-                <X className="w-3.5 h-3.5" />
-                Cancel Editing
-              </button>
-            )}
+            <div className="sm:pt-3 shrink-0">
+              {!editing ? (
+                <button
+                  type="button"
+                  onClick={() => setEditing(true)}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#111317] hover:bg-[#F75D3E] text-white text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  Edit Shop Profile
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setEditing(false)}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 text-xs font-semibold text-gray-600 hover:bg-gray-50 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Cancel Editing
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

@@ -1,11 +1,10 @@
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Gift,
   MapPin,
   Clock,
-  CheckCircle2,
   Star,
   AtSign,
   Globe,
@@ -18,18 +17,15 @@ import {
   Sparkles,
   AlertTriangle,
   Timer,
+  CheckCircle2,
 } from 'lucide-react';
 import { useAdmin } from '../context/AdminContext';
+import { api } from '../services/api';
 import { BrandLogo } from '../components/BrandLogo';
 import { WalletCardPreview } from '../components/WalletCardPreview';
-import { ShopAvatar, StatusBadge, EmptyState } from '../components/ui';
+import { ShopAvatar, StatusBadge, EmptyState, PageLoader } from '../components/ui';
 import { getCustomerCookie, setCustomerCookie } from '../utils/cookies';
 import { getInitials } from '../utils/formatters';
-
-function normalizeDigits(m = '') {
-  const d = m.replace(/\D/g, '');
-  return d.length > 10 ? d.slice(-10) : d;
-}
 
 function parseLocalTsMs(ts) {
   if (!ts) return 0;
@@ -55,43 +51,27 @@ export function JoinShopPage() {
   const navigate = useNavigate();
   const isPreviewMode = searchParams.get('preview') === '1';
   const {
-    shops,
-    programs,
-    customers,
-    memberships,
-    stampTransactions,
-    rewardRedemptions,
-    stampRequests,
-    rewardRequests,
     isAuthenticated,
     userRole,
+    realtimeTick,
     customerQrLoginOrRegister,
     ensureProgramMembership,
     requestCustomerStamp,
     requestCustomerReward,
   } = useAdmin();
 
-  // Resolve shop strictly by unguessable QR security token (never sequential shop ID)
-  const shop = useMemo(
-    () => shops.find((s) => s.qrToken && s.qrToken === qrToken) || null,
-    [shops, qrToken]
-  );
-  const shopId = shop?.id || '';
-
-  // Strictly ONLY this shop's active loyalty programs
-  const shopPrograms = useMemo(
-    () => programs.filter((p) => p.shopId === shopId && p.status === 'Active'),
-    [programs, shopId]
-  );
+  const [publicLoading, setPublicLoading] = useState(true);
+  const [publicData, setPublicData] = useState(null);
 
   // Check browser cookie on mount / shop change
-  const [loggedCustomerId, setLoggedCustomerId] = useState(null);
-  const [autoLoggedViaCookie, setAutoLoggedViaCookie] = useState(false);
+  const [loggedCustomerId, setLoggedCustomerId] = useState(() => getCustomerCookie()?.id || '');
+  const [autoLoggedViaCookie, setAutoLoggedViaCookie] = useState(() => Boolean(getCustomerCookie()?.id));
 
   // Login / First-time Registration Form state
   const [mobile, setMobile] = useState('');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
+  const [needsProfile, setNeedsProfile] = useState(false);
   const [authError, setAuthError] = useState('');
   const [submittingAuth, setSubmittingAuth] = useState(false);
 
@@ -101,41 +81,46 @@ export function JoinShopPage() {
   const [actionError, setActionError] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Auto-login from browser cookies if present
-  useEffect(() => {
-    const cookieData = getCustomerCookie();
-    if (cookieData && (cookieData.id || cookieData.mobile)) {
-      const matched =
-        customers.find((c) => c.id === cookieData.id) ||
-        customers.find(
-          (c) => normalizeDigits(c.mobile) === normalizeDigits(cookieData.mobile)
-        );
-      if (matched) {
-        setLoggedCustomerId(matched.id);
-        setAutoLoggedViaCookie(true);
-        return;
+  const loadPublicData = useCallback(
+    async (explicitCustId, { silent = false } = {}) => {
+      if (!silent) setPublicLoading(true);
+      const custId = explicitCustId ?? getCustomerCookie()?.id ?? '';
+      try {
+        const res = await api.publicJoin(qrToken, custId);
+        setPublicData(res);
+        if (res.customer) {
+          setLoggedCustomerId(res.customer.id);
+        }
+      } catch {
+        setPublicData(null);
+      } finally {
+        if (!silent) setPublicLoading(false);
       }
-    }
-    setLoggedCustomerId(null);
-    setAutoLoggedViaCookie(false);
-  }, [shopId, customers]);
-
-  // Reset selected program when switching shops
-  useEffect(() => {
-    setSelectedProgramId(null);
-  }, [shopId]);
-
-  const loggedCustomer = useMemo(
-    () => customers.find((c) => c.id === loggedCustomerId) || null,
-    [customers, loggedCustomerId]
+    },
+    [qrToken]
   );
 
-  // Live mobile match hint while typing
-  const matchedExistingByMobile = useMemo(() => {
-    const digits = normalizeDigits(mobile);
-    if (digits.length < 10) return null;
-    return customers.find((c) => normalizeDigits(c.mobile) === digits) || null;
-  }, [mobile, customers]);
+  useEffect(() => {
+    setSelectedProgramId(null);
+    loadPublicData(getCustomerCookie()?.id || '');
+  }, [qrToken, loadPublicData]);
+
+  // Live SSE sync without page refresh
+  useEffect(() => {
+    if (realtimeTick > 0) {
+      loadPublicData(loggedCustomerId || getCustomerCookie()?.id || '', { silent: true });
+    }
+  }, [realtimeTick, loggedCustomerId, loadPublicData]);
+
+  const shop = publicData?.shop || null;
+  const shopId = shop?.id || '';
+  const shopPrograms = publicData?.programs || [];
+  const loggedCustomer = publicData?.customer || null;
+  const memberships = publicData?.memberships || [];
+  const stampTransactions = publicData?.stampTransactions || [];
+  const rewardRedemptions = publicData?.rewardRedemptions || [];
+  const stampRequests = publicData?.stampRequests || [];
+  const rewardRequests = publicData?.rewardRequests || [];
 
   const selectedProgram = useMemo(
     () => shopPrograms.find((p) => p.id === selectedProgramId) || null,
@@ -286,6 +271,14 @@ export function JoinShopPage() {
     return () => clearInterval(timer);
   }, [cooldownInfo.cooldownEndsMs]);
 
+  if (publicLoading) {
+    return (
+      <div className="min-h-screen bg-[#F8F9FB] flex items-center justify-center p-4">
+        <PageLoader label="Loading shop loyalty check-in..." />
+      </div>
+    );
+  }
+
   if (!shop) {
     return (
       <div className="min-h-screen bg-[#F8F9FB] flex items-center justify-center p-4">
@@ -305,18 +298,20 @@ export function JoinShopPage() {
     setAuthError('');
     setSubmittingAuth(true);
     const res = await customerQrLoginOrRegister({
-      name: matchedExistingByMobile ? matchedExistingByMobile.name : name,
+      name,
       mobile,
       email,
     });
     setSubmittingAuth(false);
     if (!res.ok) {
+      if (res.needsProfile) setNeedsProfile(true);
       setAuthError(res.error);
       return;
     }
     setCustomerCookie(res.customer);
     setLoggedCustomerId(res.customer.id);
     setAutoLoggedViaCookie(false);
+    await loadPublicData(res.customer.id, { silent: true });
   };
 
   const handleSelectProgram = async (prog) => {
@@ -328,6 +323,7 @@ export function JoinShopPage() {
       programId: prog.id,
       customerId: loggedCustomer.id,
     });
+    await loadPublicData(loggedCustomer.id, { silent: true });
   };
 
   const handleRequestStamp = async () => {
@@ -340,6 +336,7 @@ export function JoinShopPage() {
       customerId: loggedCustomer.id,
       note: `QR check-in at ${shop.name}`,
     });
+    await loadPublicData(loggedCustomer.id, { silent: true });
     setActionBusy(false);
     if (res && !res.ok && res.error) {
       setActionError(res.error);
@@ -355,6 +352,7 @@ export function JoinShopPage() {
       programId: selectedProgram.id,
       customerId: loggedCustomer.id,
     });
+    await loadPublicData(loggedCustomer.id, { silent: true });
     setActionBusy(false);
     if (res && !res.ok && res.error) {
       setActionError(res.error);
@@ -409,24 +407,26 @@ export function JoinShopPage() {
             <div className="absolute inset-0 bg-black/30" />
           </div>
 
-          <div className="px-6 pb-6">
-            <div className="-mt-9 relative flex items-end gap-3.5">
-              {shop.logoUrl ? (
-                <img
-                  src={shop.logoUrl}
-                  alt={shop.name}
-                  className="w-16 h-16 rounded-2xl object-cover border-4 border-white shadow-md bg-white"
-                />
-              ) : (
-                <div className="rounded-2xl border-4 border-white shadow-md">
-                  <ShopAvatar name={shop.name} color={shop.logoColor} size="lg" />
-                </div>
-              )}
-              <div className="pb-1">
+          <div className="px-4 sm:px-6 pb-5 sm:pb-6">
+            <div className="relative flex flex-col sm:flex-row sm:items-end gap-2.5 sm:gap-3.5">
+              <div className="relative w-fit shrink-0 -mt-9 z-10">
+                {shop.logoUrl ? (
+                  <img
+                    src={shop.logoUrl}
+                    alt={shop.name}
+                    className="w-16 h-16 rounded-2xl object-cover border-4 border-white shadow-md bg-white"
+                  />
+                ) : (
+                  <div className="rounded-2xl border-4 border-white shadow-md bg-white">
+                    <ShopAvatar name={shop.name} color={shop.logoColor} size="lg" />
+                  </div>
+                )}
+              </div>
+              <div className="pt-0.5 sm:pt-2.5 min-w-0">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-[#F75D3E]">
                   {shop.category} • {shop.city}
                 </span>
-                <h1 className="text-xl font-display font-extrabold text-[#111317]">
+                <h1 className="text-lg sm:text-xl font-display font-extrabold text-[#111317] leading-tight">
                   {shop.name}
                 </h1>
               </div>
@@ -515,16 +515,12 @@ export function JoinShopPage() {
                   placeholder="+91 98765 43210"
                   className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-gray-200 bg-[#F8F9FB] focus:bg-white focus:outline-none focus:border-[#F75D3E]"
                 />
-                {matchedExistingByMobile && (
-                  <p className="mt-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    Existing customer found: {matchedExistingByMobile.name} (
-                    {matchedExistingByMobile.id})
-                  </p>
-                )}
+                <p className="mt-1 text-[10.5px] text-gray-400">
+                  Already registered? Just enter your mobile number and submit.
+                </p>
               </div>
 
-              {!matchedExistingByMobile && (
+              {(needsProfile || name || email) && (
                 <>
                   <div>
                     <label className="block text-xs font-semibold text-gray-700 mb-1">
@@ -541,7 +537,7 @@ export function JoinShopPage() {
 
                   <div>
                     <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Email Address
+                      Email Address (Optional)
                     </label>
                     <input
                       type="email"
@@ -562,9 +558,7 @@ export function JoinShopPage() {
                 className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl text-sm font-semibold bg-[#F75D3E] hover:bg-[#E5492B] text-white shadow-sm cursor-pointer disabled:opacity-60"
               >
                 {submittingAuth && <Loader2 className="w-4 h-4 animate-spin" />}
-                {matchedExistingByMobile
-                  ? `Continue as ${matchedExistingByMobile.name}`
-                  : 'Login & View Shop Loyalty Programs'}
+                {needsProfile ? 'Register & View Shop Loyalty Programs' : 'Login & View Shop Loyalty Programs'}
               </button>
             </form>
           </div>

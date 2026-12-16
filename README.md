@@ -122,8 +122,11 @@ npm run dev
 
 Vite proxies `/api/*` requests to `http://localhost:5000` automatically.
 
-### 6. Build for Production
+### 6. Build for Production & Deploy
 
 ```bash
 npm run build
+npm run server
 ```
+
+When `dist/` is built, Express (`server/index.js`) automatically serves the React frontend and handles SPA routes on the same server, enabling single-service free deployment on **Render** + free **Aiven / TiDB Cloud MySQL**. Set `DB_SSL=true`, `AUTH_SECRET`, and real `SMTP_*` credentials in your hosting environment variables.

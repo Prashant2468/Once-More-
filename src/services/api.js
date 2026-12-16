@@ -1,7 +1,40 @@
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+const AUTH_TOKEN_KEY = 'once_more_auth_token_v1';
+
+let inMemoryToken =
+  typeof window !== 'undefined' ? window.localStorage.getItem(AUTH_TOKEN_KEY) || '' : '';
+
+export function getAuthToken() {
+  return inMemoryToken;
+}
+
+export function setAuthToken(token = '') {
+  inMemoryToken = token || '';
+  if (typeof window !== 'undefined') {
+    try {
+      if (inMemoryToken) {
+        window.localStorage.setItem(AUTH_TOKEN_KEY, inMemoryToken);
+      } else {
+        window.localStorage.removeItem(AUTH_TOKEN_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+export function getEventsUrl() {
+  const token = getAuthToken();
+  const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+  return `${API_BASE}/api/events${qs}`;
+}
+
 async function request(path, options = {}) {
-  const res = await fetch(path, {
+  const token = getAuthToken();
+  const res = await fetch(`${API_BASE}${path}`, {
     headers: {
       'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(options.headers || {}),
     },
     ...options,
@@ -9,6 +42,7 @@ async function request(path, options = {}) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(data.error || `API request failed (${res.status})`);
+    err.status = res.status;
     err.payload = data;
     throw err;
   }
@@ -18,6 +52,12 @@ async function request(path, options = {}) {
 export const api = {
   health: () => request('/api/health'),
   bootstrap: () => request('/api/bootstrap'),
+  publicJoin: (qrToken, customerCode = '') =>
+    request(
+      `/api/public/join/${encodeURIComponent(qrToken)}${
+        customerCode ? `?customerCode=${encodeURIComponent(customerCode)}` : ''
+      }`
+    ),
 
   // Auth
   adminLogin: (payload) =>

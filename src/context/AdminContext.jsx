@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useMemo, useState, useCallback, useEffect, useRef } from 'react';
 import { REFERENCE_TODAY } from '../utils/formatters';
 import { getCustomerCookie, setCustomerCookie } from '../utils/cookies';
-import { api } from '../services/api';
+import { api, getAuthToken, setAuthToken, getEventsUrl } from '../services/api';
 
 const AdminContext = createContext(null);
 
@@ -20,6 +20,7 @@ function loadAuthSession() {
     if (!raw) return defaults;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed.isAuthenticated !== 'boolean') return defaults;
+    if (parsed.isAuthenticated && !getAuthToken()) return defaults;
     return {
       ...defaults,
       ...parsed,
@@ -66,6 +67,7 @@ export function AdminProvider({ children }) {
   const [dbLoading, setDbLoading] = useState(true);
   const [dbConnected, setDbConnected] = useState(false);
   const [dbError, setDbError] = useState('');
+  const [realtimeTick, setRealtimeTick] = useState(0);
 
   const [toasts, setToasts] = useState([]);
   const [unreadNotifications, setUnreadNotifications] = useState(4);
@@ -128,6 +130,11 @@ export function AdminProvider({ children }) {
     if (!silent) setDbLoading(true);
     try {
       const data = await api.bootstrap();
+      if (data.authenticated === false && liveSessionRef.current.isAuthenticated) {
+        setAuthToken('');
+        setIsAuthenticated(false);
+        setActiveShopId('');
+      }
       setShops(data.shops || []);
       setPrograms(data.programs || []);
       setCustomers(data.customers || []);
@@ -172,6 +179,7 @@ export function AdminProvider({ children }) {
         if (!payload || payload.type === 'connected') return;
 
         // Immediately re-sync state from MySQL for all open views
+        setRealtimeTick((n) => n + 1);
         syncFromDb({ silent: true });
 
         const sess = liveSessionRef.current;
@@ -231,7 +239,7 @@ export function AdminProvider({ children }) {
     };
 
     try {
-      es = new EventSource('/api/events');
+      es = new EventSource(getEventsUrl());
       es.onopen = () => {
         sseActive = true;
       };
@@ -458,6 +466,7 @@ export function AdminProvider({ children }) {
     async ({ email, password }) => {
       try {
         const res = await api.adminLogin({ email, password });
+        if (res.token) setAuthToken(res.token);
         setAdminProfile(res.admin);
         setUserRole('admin');
         setIsAuthenticated(true);
@@ -471,10 +480,20 @@ export function AdminProvider({ children }) {
     [syncFromDb, showToast]
   );
 
-  const loginShopkeeper = useCallback(
-    async ({ ownerName, email }) => {
+  const sendShopkeeperOtp = useCallback(async ({ ownerName, email }) => {
+    try {
+      const res = await api.sendShopkeeperOtp({ ownerName, email });
+      return { ok: true, ...res };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }, []);
+
+  const verifyShopkeeperOtp = useCallback(
+    async ({ email, otp }) => {
       try {
-        const res = await api.shopkeeperLogin({ ownerName, email });
+        const res = await api.verifyShopkeeperOtp({ email, otp });
+        if (res.token) setAuthToken(res.token);
         setUserRole('shopkeeper');
         setActiveShopId(res.shopCode);
         setShopkeeperNotifications([]);
@@ -490,7 +509,17 @@ export function AdminProvider({ children }) {
   );
 
   const logout = useCallback(() => {
+    setAuthToken('');
     setIsAuthenticated(false);
+    setActiveShopId('');
+    setShops([]);
+    setPrograms([]);
+    setCustomers([]);
+    setMemberships([]);
+    setStampTransactions([]);
+    setRewardRedemptions([]);
+    setStampRequests([]);
+    setRewardRequests([]);
     showToast('Logged out', 'You have signed out of Once More.', 'info');
   }, [showToast]);
 
@@ -895,8 +924,10 @@ export function AdminProvider({ children }) {
     markAllNotificationsRead,
     markShopkeeperNotificationsRead,
     loginAdmin,
-    loginShopkeeper,
+    sendShopkeeperOtp,
+    verifyShopkeeperOtp,
     logout,
+    realtimeTick,
     addShop,
     updateShop,
     changeShopStatus,

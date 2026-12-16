@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useAdmin } from '../../context/AdminContext';
 import { WALLET_CARD_THEMES } from '../../utils/constants';
+import { fileToBase64Image } from '../../utils/image';
 import { WalletCardPreview } from '../../components/WalletCardPreview';
 import { Modal, EmptyState, PageLoader } from '../../components/ui';
 
@@ -123,19 +124,20 @@ export function WalletCardDesignerPage() {
     }));
   };
 
-  const handleImageUpload = (target, e) => {
+  const handleImageUpload = async (target, e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || '');
+    try {
+      const result = await fileToBase64Image(file);
+      if (!result) return;
       if (target === 'logo') {
         updateShop(shop.id, { logoUrl: result });
       } else {
         setDesign((prev) => ({ ...prev, bgImageUrl: result }));
       }
-    };
-    reader.readAsDataURL(file);
+    } catch {
+      // Ignore failed image read
+    }
   };
 
   const handleReset = () => {
