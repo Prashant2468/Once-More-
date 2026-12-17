@@ -1,6 +1,6 @@
 import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { RefreshCw, Database } from 'lucide-react';
+import { RefreshCw, WifiOff } from 'lucide-react';
 import { AdminProvider, useAdmin } from './context/AdminContext';
 import { AdminLayout } from './components/AdminLayout';
 import { ShopkeeperLayout } from './components/ShopkeeperLayout';
@@ -41,7 +41,7 @@ function AppRoutes() {
   if (dbLoading) {
     return (
       <div className="min-h-screen bg-[#F8F9FB] flex items-center justify-center">
-        <PageLoader label="Connecting to Once More MySQL database (oncemore_db)..." />
+        <PageLoader label="Loading Once More..." />
       </div>
     );
   }
@@ -51,14 +51,13 @@ function AppRoutes() {
       <div className="min-h-screen bg-[#F8F9FB] flex items-center justify-center p-4">
         <div className="max-w-md w-full rounded-3xl bg-white border border-gray-200 shadow-xl p-8 text-center space-y-4">
           <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
-            <Database className="w-6 h-6" />
+            <WifiOff className="w-6 h-6" />
           </div>
           <h1 className="text-lg font-display font-bold text-[#111317]">
-            Database Server Not Reachable
+            Service Temporarily Unavailable
           </h1>
-          <p className="text-xs text-gray-600 leading-relaxed">{dbError}</p>
-          <p className="text-[11px] font-mono bg-[#F8F9FB] border border-gray-200 rounded-xl p-2.5 text-gray-700">
-            npm run server
+          <p className="text-xs text-gray-600 leading-relaxed">
+            Unable to connect right now. Please check your internet connection and try again.
           </p>
           <button
             type="button"

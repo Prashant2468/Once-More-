@@ -118,7 +118,9 @@ function nowDateTimeStr() {
 
 function toIsoTs(mysqlDt) {
   if (!mysqlDt) return null;
-  return String(mysqlDt).replace(' ', 'T');
+  const s = String(mysqlDt).trim();
+  const d = new Date(s.includes('T') ? s : s.replace(' ', 'T'));
+  return Number.isNaN(d.getTime()) ? s.replace(' ', 'T') : d.toISOString();
 }
 
 function hashOtp(otp) {
@@ -963,6 +965,7 @@ app.get('/api/public/join/:qrToken', async (req, res) => {
     let rewardRedemptions = [];
     let stampRequests = [];
     let rewardRequests = [];
+    const cooldownByProgram = {};
 
     if (customerCode) {
       const [[custRow]] = await pool.query(
@@ -1087,6 +1090,50 @@ app.get('/api/public/join/:qrToken', async (req, res) => {
           status: rr.status,
           processedAt: toIsoTs(rr.processed_at),
         }));
+
+        const nowEpoch = Date.now();
+        for (const p of programs) {
+          const cooldownHours =
+            p.stampCooldownHours !== null && p.stampCooldownHours !== undefined
+              ? Number(p.stampCooldownHours)
+              : 12;
+          const latestStampMs = Math.max(
+            0,
+            ...txnRows
+              .filter((t) => t.program_code === p.id)
+              .map((t) => parseMysqlLocalDateTimeMs(t.issued_at)),
+            ...sReqRows
+              .filter((sr) => sr.program_code === p.id && sr.status === 'Approved')
+              .map((sr) => parseMysqlLocalDateTimeMs(sr.processed_at))
+          );
+          const latestRedeemMs = Math.max(
+            0,
+            ...redRows
+              .filter((r) => r.program_code === p.id)
+              .map((r) => parseMysqlLocalDateTimeMs(r.redeemed_at)),
+            ...rReqRows
+              .filter((rr) => rr.program_code === p.id && rr.status === 'Redeemed')
+              .map((rr) => parseMysqlLocalDateTimeMs(rr.processed_at))
+          );
+          const latestActionMs = Math.max(latestStampMs, latestRedeemMs);
+          if (cooldownHours > 0 && latestActionMs > 0) {
+            const remainingMs = Math.max(
+              0,
+              latestActionMs + cooldownHours * 60 * 60 * 1000 - nowEpoch
+            );
+            cooldownByProgram[p.id] = {
+              cooldownHours,
+              remainingMs,
+              reason: latestRedeemMs >= latestStampMs ? 'redeemed' : 'stamp',
+            };
+          } else {
+            cooldownByProgram[p.id] = {
+              cooldownHours,
+              remainingMs: 0,
+              reason: null,
+            };
+          }
+        }
       }
     }
 
@@ -1100,6 +1147,7 @@ app.get('/api/public/join/:qrToken', async (req, res) => {
       rewardRedemptions,
       stampRequests,
       rewardRequests,
+      cooldownByProgram,
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -2032,6 +2080,7 @@ app.post('/api/stamp-requests', async (req, res) => {
             error: `Cooldown active. You can request your next stamp in ${formatDurationShort(
               remainingMs
             )}.`,
+            cooldownRemainingMs: remainingMs,
           });
         }
       }

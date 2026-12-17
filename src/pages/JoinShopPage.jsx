@@ -80,6 +80,7 @@ export function JoinShopPage() {
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [publicSyncedAtMs, setPublicSyncedAtMs] = useState(() => Date.now());
 
   const loadPublicData = useCallback(
     async (explicitCustId, { silent = false } = {}) => {
@@ -88,6 +89,7 @@ export function JoinShopPage() {
       try {
         const res = await api.publicJoin(qrToken, custId);
         setPublicData(res);
+        setPublicSyncedAtMs(Date.now());
         if (res.customer) {
           setLoggedCustomerId(res.customer.id);
         }
@@ -183,6 +185,24 @@ export function JoinShopPage() {
     if (!loggedCustomer || !selectedProgram) {
       return { cooldownHours: 12, cooldownEndsMs: 0, reason: null };
     }
+
+    const serverCooldown = publicData?.cooldownByProgram?.[selectedProgram.id];
+    if (serverCooldown) {
+      const cooldownHours =
+        serverCooldown.cooldownHours !== undefined && serverCooldown.cooldownHours !== null
+          ? Number(serverCooldown.cooldownHours)
+          : 12;
+      if (cooldownHours <= 0) {
+        return { cooldownHours: 0, cooldownEndsMs: 0, reason: null };
+      }
+      const remainingMs = Math.max(0, Number(serverCooldown.remainingMs || 0));
+      return {
+        cooldownHours,
+        cooldownEndsMs: remainingMs > 0 ? publicSyncedAtMs + remainingMs : 0,
+        reason: serverCooldown.reason || null,
+      };
+    }
+
     const cooldownHours =
       selectedProgram.stampCooldownHours !== undefined &&
       selectedProgram.stampCooldownHours !== null
@@ -246,6 +266,8 @@ export function JoinShopPage() {
   }, [
     loggedCustomer,
     selectedProgram,
+    publicData,
+    publicSyncedAtMs,
     shopId,
     stampTransactions,
     stampRequests,

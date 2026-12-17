@@ -153,7 +153,7 @@ export function AdminProvider({ children }) {
       setDbConnected(false);
       setDbError(
         err.message ||
-          'Unable to connect to MySQL API server. Make sure `npm run server` is running.'
+          'Unable to connect to Once More servers. Please try again in a moment.'
       );
       return false;
     } finally {
@@ -531,7 +531,7 @@ export function AdminProvider({ children }) {
     async (formData) => {
       const res = await api.addShop(formData);
       await syncFromDb({ silent: true });
-      showToast('New shop registered', `${formData.name.trim()} saved to MySQL.`);
+      showToast('New shop registered', `${formData.name.trim()} has been created.`);
       return res.shopCode;
     },
     [syncFromDb, showToast]
@@ -541,7 +541,7 @@ export function AdminProvider({ children }) {
     async (shopId, updates) => {
       await api.updateShop(shopId, updates);
       await syncFromDb({ silent: true });
-      showToast('Shop details updated', 'Changes saved to MySQL.');
+      showToast('Shop details updated', 'Changes saved successfully.');
     },
     [syncFromDb, showToast]
   );
@@ -561,7 +561,7 @@ export function AdminProvider({ children }) {
       const target = derived.shopMap[shopId];
       await api.deleteShop(shopId);
       await syncFromDb({ silent: true });
-      showToast('Shop deleted', `${target?.name || shopId} removed from MySQL.`, 'info');
+      showToast('Shop deleted', `${target?.name || shopId} has been removed.`, 'info');
     },
     [derived.shopMap, syncFromDb, showToast]
   );
@@ -570,7 +570,7 @@ export function AdminProvider({ children }) {
     async (shopId, prefs) => {
       await api.updateShopPrefs(shopId, prefs);
       await syncFromDb({ silent: true });
-      showToast('Preferences saved', 'Shopkeeper settings updated in MySQL.');
+      showToast('Preferences saved', 'Shopkeeper settings updated successfully.');
     },
     [syncFromDb, showToast]
   );
@@ -583,7 +583,7 @@ export function AdminProvider({ children }) {
     async (shopId, data) => {
       const res = await api.createProgram({ shopId, ...data });
       await syncFromDb({ silent: true });
-      showToast('Loyalty program created', `"${data.name.trim()}" saved to MySQL.`);
+      showToast('Loyalty program created', `"${data.name.trim()}" is ready.`);
       return res.programCode;
     },
     [syncFromDb, showToast]
@@ -625,7 +625,7 @@ export function AdminProvider({ children }) {
     async (programId, cardDesign) => {
       await api.saveCardDesign(programId, cardDesign);
       await syncFromDb({ silent: true });
-      showToast('Wallet card design saved', 'Saved to MySQL and live for customers.');
+      showToast('Wallet card design saved', 'Design updated and live for customers.');
     },
     [syncFromDb, showToast]
   );
@@ -639,7 +639,7 @@ export function AdminProvider({ children }) {
       try {
         const res = await api.addCustomer(payload);
         await syncFromDb({ silent: true });
-        showToast('Customer added', `${payload.name.trim()} saved to MySQL.`);
+        showToast('Customer added', `${payload.name.trim()} has been added.`);
         return { ok: true, customerCode: res.customerCode };
       } catch (err) {
         return { ok: false, error: err.message };
@@ -653,7 +653,7 @@ export function AdminProvider({ children }) {
       try {
         await api.updateCustomer(customerId, updates);
         await syncFromDb({ silent: true });
-        showToast('Customer updated', 'Customer profile saved to MySQL.');
+        showToast('Customer updated', 'Customer profile saved successfully.');
         return { ok: true };
       } catch (err) {
         return { ok: false, error: err.message };
@@ -782,7 +782,7 @@ export function AdminProvider({ children }) {
       try {
         await api.approveStampRequest(requestId);
         await syncFromDb({ silent: true });
-        showToast('Stamp request approved', '+1 stamp issued and recorded in MySQL.');
+        showToast('Stamp request approved', '+1 stamp issued and recorded.');
         return true;
       } catch (err) {
         showToast('Action failed', err.message, 'error');
@@ -815,7 +815,7 @@ export function AdminProvider({ children }) {
       try {
         await api.issueManualStamp({ shopId, programId, customerId, note });
         await syncFromDb({ silent: true });
-        showToast('Stamp issued', '+1 verified stamp recorded in MySQL.');
+        showToast('Stamp issued', '+1 verified stamp recorded.');
         return { ok: true };
       } catch (err) {
         return { ok: false, error: err.message };
@@ -865,7 +865,7 @@ export function AdminProvider({ children }) {
     async (updates) => {
       await api.updateAdminProfile(updates);
       await syncFromDb({ silent: true });
-      showToast('Admin profile updated', 'Saved to MySQL.');
+      showToast('Admin profile updated', 'Profile changes saved.');
     },
     [syncFromDb, showToast]
   );
@@ -874,7 +874,7 @@ export function AdminProvider({ children }) {
     async (currentPassword, newPassword) => {
       try {
         await api.changeAdminPassword({ currentPassword, newPassword });
-        showToast('Password updated', 'Super Admin password changed in MySQL.');
+        showToast('Password updated', 'Super Admin password changed successfully.');
         return { ok: true };
       } catch (err) {
         return { ok: false, error: err.message };
@@ -888,7 +888,7 @@ export function AdminProvider({ children }) {
       const next = { ...platformSettings, ...updates };
       await api.updatePlatformSettings(next);
       await syncFromDb({ silent: true });
-      showToast('Platform settings saved', 'Updated in MySQL.');
+      showToast('Platform settings saved', 'Platform settings updated.');
     },
     [platformSettings, syncFromDb, showToast]
   );
