@@ -28,6 +28,7 @@ export async function setupAndSeedDatabase() {
   const ssl =
     process.env.DB_SSL === 'true'
       ? {
+          minVersion: 'TLSv1.2',
           rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
         }
       : undefined;

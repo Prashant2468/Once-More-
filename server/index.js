@@ -2532,8 +2532,16 @@ if (fs.existsSync(distIndex)) {
   app.get(/^(?!\/api).*/, (_req, res) => {
     res.sendFile(distIndex);
   });
+} else {
+  app.get('/', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'Once More API',
+      message: 'Frontend build (dist/index.html) not found. Ensure Render Build Command is: npm install && npm run build',
+    });
+  });
 }
 
-app.listen(PORT, () => {
-  console.log(`Once More API server running on http://localhost:${PORT}`);
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Once More API server running on http://0.0.0.0:${PORT}`);
 });
